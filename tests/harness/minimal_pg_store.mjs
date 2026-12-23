@@ -37,6 +37,9 @@ export class MinimalPostgresStore {
       };
       this.tables.users.set(input.user_id, user);
     } else {
+      if ((input.device_id || 1) === 1 && input.unidentified_access_key_hash_b64) {
+        user.unidentified_access_key_hash = Buffer.from(input.unidentified_access_key_hash_b64, 'base64');
+      }
       user.device_list_version += 1;
       user.last_active_day = new Date().toISOString().slice(0, 10);
     }
