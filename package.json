@@ -1,0 +1,12 @@
+{
+  "name": "tawasol-zero-storage-relay",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Zero-Knowledge & Zero-Storage E2EE Relay Tunnel Server (RAM-Only)",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node live-relay-server.mjs"
+  }
+}
