@@ -30,6 +30,7 @@ export class MinimalPostgresStore {
         user_id: input.user_id,
         phone_hash: input.phone_hash || null,
         username: input.username || null,
+        owner_sign_pub_b64: input.identity_sign_pub_b64 || null,
         unidentified_access_key_hash: Buffer.from(input.unidentified_access_key_hash_b64, 'base64'),
         device_list_version: 1,
         created_at: new Date().toISOString(),
@@ -37,6 +38,9 @@ export class MinimalPostgresStore {
       };
       this.tables.users.set(input.user_id, user);
     } else {
+      if (!user.owner_sign_pub_b64 && input.identity_sign_pub_b64) {
+        user.owner_sign_pub_b64 = input.identity_sign_pub_b64;
+      }
       if ((input.device_id || 1) === 1 && input.unidentified_access_key_hash_b64) {
         user.unidentified_access_key_hash = Buffer.from(input.unidentified_access_key_hash_b64, 'base64');
       }

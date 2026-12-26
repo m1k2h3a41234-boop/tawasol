@@ -42,10 +42,56 @@ export class ProductionDevRelay {
     this.userPublicDirectory = new Map(); // user_id -> { user_id, username, identity_pub_b64, delivery_token_b64 }
 
     this.mediaBlobs = new Map();
-    this.wsClients = new Map(); // `${userId}:${deviceId}` -> { socket, userId, deviceId, sendJson }
+    this.mediaTotalBytes = 0;
+    this.maxTotalMediaRamBytes = 250 * 1024 * 1024; // 250 MB global RAM DoS ceiling
+    this.wsClients = new Map(); // `${userId}:${deviceId}` -> { socket, userId, deviceId, sendJson, watchedIds }
     this.inFlight = new Map();
+    this._rateBuckets = new Map(); // `${bucket}:${ip}` -> { count, resetAt }
     this.metrics = { relayed: 0, queued: 0, purged: 0, mediaPurged: 0 };
     this.server = null;
+  }
+
+  _clientIp(req) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+    return req.socket?.remoteAddress || 'unknown';
+  }
+
+  _checkRateLimit(req, bucket, limitPerMinute) {
+    const key = `${bucket}:${this._clientIp(req)}`;
+    const now = Date.now();
+    let entry = this._rateBuckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 1, resetAt: now + 60_000 };
+      this._rateBuckets.set(key, entry);
+      if (this._rateBuckets.size > 5000) {
+        for (const [k, v] of this._rateBuckets.entries()) {
+          if (now > v.resetAt) this._rateBuckets.delete(k);
+        }
+      }
+      return { ok: true };
+    }
+    entry.count += 1;
+    if (entry.count > limitPerMinute) {
+      return { ok: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+    }
+    return { ok: true };
+  }
+
+  _verifyEd25519Raw(rawPub32, messageStr, sig64) {
+    try {
+      if (!Buffer.isBuffer(rawPub32) || rawPub32.length !== 32) return false;
+      if (!Buffer.isBuffer(sig64) || sig64.length !== 64) return false;
+      const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+      const keyObj = crypto.createPublicKey({
+        key: Buffer.concat([spkiPrefix, rawPub32]),
+        format: 'der',
+        type: 'spki',
+      });
+      return crypto.verify(null, Buffer.from(messageStr, 'utf8'), keyObj, sig64);
+    } catch {
+      return false;
+    }
   }
 
   _corsHeaders(extra = {}) {
@@ -54,6 +100,10 @@ export class ProductionDevRelay {
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Expected-Acks, X-Media-Download-Token',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
       ...extra,
     };
   }
@@ -216,17 +266,51 @@ export class ProductionDevRelay {
     }
 
     if (req.method === 'POST' && p === '/api/v1/auth/otp/request') {
+      const rl = this._checkRateLimit(req, 'auth', 20);
+      if (!rl.ok) {
+        res.writeHead(429, this._corsHeaders({ 'Retry-After': String(rl.retryAfterSec), 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify({ error: '429 TOO_MANY_REQUESTS' }));
+        return;
+      }
       const body = JSON.parse((await this._readBody(req, 4096)).toString('utf8'));
       const ph = hashPhoneArgon2id(body.phone || '', this.phonePepper);
-      const otp = '123456'; // Dev/Local test OTP (in prod dispatched via SMS gateway)
+      const isProd = process.env.NODE_ENV === 'production';
+      const otp = isProd ? String(crypto.randomInt(100000, 999999)) : '123456';
       const salt = crypto.randomBytes(16);
       const digest = crypto.argon2Sync('argon2id', { message: Buffer.from(otp), nonce: salt, parallelism: 1, tagLength: 32, memory: 16384, passes: 2 });
       this.redis.setEx(`otp:${ph.toString('hex')}`, Buffer.concat([salt, digest]), 180);
-      this._sendJson(res, 200, { status: 'otp_dispatched', ttl_sec: 180, dev_hint: '123456' });
+      this._sendJson(res, 200, isProd ? { status: 'otp_dispatched', ttl_sec: 180 } : { status: 'otp_dispatched', ttl_sec: 180, dev_hint: '123456' });
+      return;
+    }
+
+    // Single-use Ed25519 Proof-of-Possession challenge to prevent account takeover on re-registration
+    if (req.method === 'POST' && p === '/api/v1/auth/challenge') {
+      const rl = this._checkRateLimit(req, 'auth', 30);
+      if (!rl.ok) {
+        res.writeHead(429, this._corsHeaders({ 'Retry-After': String(rl.retryAfterSec), 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify({ error: '429 TOO_MANY_REQUESTS' }));
+        return;
+      }
+      const body = JSON.parse((await this._readBody(req, 4096)).toString('utf8'));
+      const cleanU = body.username ? String(body.username).trim().toLowerCase() : null;
+      const targetUid = (cleanU ? this.usernameIndex.get(cleanU) : null) || body.user_id || '';
+      if (!targetUid) {
+        this._sendJson(res, 400, { error: 'user_id or username required' });
+        return;
+      }
+      const nonceB64 = crypto.randomBytes(32).toString('base64');
+      this.redis.setEx(`auth_chal:${targetUid}`, nonceB64, 60);
+      this._sendJson(res, 200, { user_id: targetUid, nonce_b64: nonceB64, ttl_sec: 60 });
       return;
     }
 
     if (req.method === 'POST' && p === '/api/v1/auth/register') {
+      const rl = this._checkRateLimit(req, 'auth', 25);
+      if (!rl.ok) {
+        res.writeHead(429, this._corsHeaders({ 'Retry-After': String(rl.retryAfterSec), 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify({ error: '429 TOO_MANY_REQUESTS' }));
+        return;
+      }
       const body = JSON.parse((await this._readBody(req, 2 * 1024 * 1024)).toString('utf8'));
       let phoneHash = null;
       if (body.phone) {
@@ -251,6 +335,27 @@ export class ProductionDevRelay {
       const existingUid = userKey ? this.usernameIndex.get(userKey) : null;
       const userId = existingUid || body.user_id || crypto.randomUUID();
       const deviceId = body.device_id || 1;
+
+      // ANTI-TAKEOVER CHECK: If this account already exists with an Ed25519 owner key,
+      // require a valid Ed25519 signature over the single-use server challenge nonce!
+      const existingUserRow = this.pg.tables.users.get(userId);
+      if (existingUserRow && existingUserRow.owner_sign_pub_b64) {
+        const ownerPubBuf = Buffer.from(existingUserRow.owner_sign_pub_b64, 'base64');
+        if (ownerPubBuf.length === 32) {
+          const expectedNonce = this.redis.getDel(`auth_chal:${userId}`);
+          const givenNonce = body.auth_nonce_b64 || '';
+          const givenSigB64 = body.auth_signature_b64 || '';
+          const verified =
+            expectedNonce &&
+            expectedNonce === givenNonce &&
+            this._verifyEd25519Raw(ownerPubBuf, `ZSM_AUTH_V1|${userId}|${expectedNonce}`, Buffer.from(givenSigB64, 'base64'));
+          if (!verified) {
+            this._sendJson(res, 403, { error: '403 ACCOUNT_OWNERSHIP_REQUIRED' });
+            return;
+          }
+        }
+      }
+
       const refreshToken = crypto.randomBytes(32).toString('base64url');
       const refreshHash = crypto.createHash('sha256').update(refreshToken).digest('hex');
 
@@ -299,6 +404,12 @@ export class ProductionDevRelay {
 
     // UNAUTHENTICATED Sealed Sender channel (Audit Fix V-01: forbids Authorization header!)
     if (req.method === 'POST' && p === '/api/v1/messages/sealed') {
+      const rl = this._checkRateLimit(req, 'sealed', 180);
+      if (!rl.ok) {
+        res.writeHead(429, this._corsHeaders({ 'Retry-After': String(rl.retryAfterSec), 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify({ error: '429 TOO_MANY_REQUESTS' }));
+        return;
+      }
       if (req.headers.authorization) {
         this._sendJson(res, 400, { error: 'Authorization header forbidden on Sealed Sender channel' });
         return;
@@ -340,8 +451,14 @@ export class ProductionDevRelay {
       return;
     }
 
-    // Public handle OR 12-char short pairing code lookup (returns public key + delivery token ONLY)
+    // Public handle OR 12-char short pairing code lookup (strictly rate-limited against enumeration!)
     if (req.method === 'GET' && p === '/api/v1/users/lookup') {
+      const rl = this._checkRateLimit(req, 'lookup', 25);
+      if (!rl.ok) {
+        res.writeHead(429, this._corsHeaders({ 'Retry-After': String(rl.retryAfterSec), 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify({ error: '429 TOO_MANY_REQUESTS' }));
+        return;
+      }
       const qRaw = (url.searchParams.get('username') || '').trim().replace(/^@/, '');
       const q = qRaw.toLowerCase();
       const qCompact = qRaw.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
@@ -371,8 +488,12 @@ export class ProductionDevRelay {
       return;
     }
 
-    // List registered online/discoverable peers
+    // Anti-Enumeration Hardening: Disable global user directory dumping in production!
     if (req.method === 'GET' && p === '/api/v1/users/directory') {
+      if (process.env.NODE_ENV === 'production') {
+        this._sendJson(res, 200, { users: [] });
+        return;
+      }
       const peers = Array.from(this.userPublicDirectory.values())
         .filter((u) => u.user_id !== claims.uid)
         .map((u) => ({ ...u, is_online: this._isUserOnline(u.user_id) }));
@@ -411,15 +532,33 @@ export class ProductionDevRelay {
     }
 
     if (req.method === 'POST' && p === '/api/v1/media/upload') {
+      const rl = this._checkRateLimit(req, 'media', 25);
+      if (!rl.ok) {
+        res.writeHead(429, this._corsHeaders({ 'Retry-After': String(rl.retryAfterSec), 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify({ error: '429 TOO_MANY_REQUESTS' }));
+        return;
+      }
       const expectedAcks = Number(req.headers['x-expected-acks'] || 1);
       const blob = await this._readBody(req, MAX_MEDIA_BYTES);
+      // Enforce 250 MB global RAM media ceiling (evict & zero-fill oldest blobs on pressure)
+      while (this.mediaTotalBytes + blob.length > this.maxTotalMediaRamBytes && this.mediaBlobs.size > 0) {
+        const oldestKey = this.mediaBlobs.keys().next().value;
+        const oldBuf = this.mediaBlobs.get(oldestKey);
+        if (oldBuf) {
+          this.mediaTotalBytes -= oldBuf.length;
+          oldBuf.fill(0);
+        }
+        this.mediaBlobs.delete(oldestKey);
+      }
       const mediaId = 'm_' + crypto.randomBytes(24).toString('hex');
       const dlToken = crypto.randomBytes(24).toString('hex');
       const ackSecret = crypto.randomBytes(24).toString('hex');
       const dlHashHex = crypto.createHash('sha256').update(dlToken).digest('hex');
       const expMs = Date.now() + 14 * 86400 * 1000;
 
-      this.mediaBlobs.set(mediaId, Buffer.from(blob));
+      const copy = Buffer.from(blob);
+      this.mediaBlobs.set(mediaId, copy);
+      this.mediaTotalBytes += copy.length;
       this.redis.setMediaMeta(mediaId, { expectedAcks, dlHashHex, ackSecretHex: ackSecret, expMs });
       this._sendJson(res, 201, { media_id: mediaId, download_token: dlToken, ack_secret: ackSecret, expires_at_ms: expMs });
       return;
@@ -444,13 +583,21 @@ export class ProductionDevRelay {
 
     if (req.method === 'GET' && p === '/api/v1/calls/turn-credentials') {
       const ttl = 600;
-      const username = `${Math.floor(Date.now() / 1000) + ttl}:${crypto.randomBytes(6).toString('hex')}`;
-      const credential = crypto.createHmac('sha1', this.turnSecret).update(username).digest('base64');
+      const rawTurnUrls = (process.env.TURN_URLS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const staticUser = (process.env.TURN_USERNAME || '').trim();
+      const staticCred = (process.env.TURN_CREDENTIAL || '').trim();
+      const username = staticUser || `${Math.floor(Date.now() / 1000) + ttl}:${crypto.randomBytes(6).toString('hex')}`;
+      const credential = staticCred || crypto.createHmac('sha1', this.turnSecret).update(username).digest('base64');
       this._sendJson(res, 200, {
-        urls: ['stun:stun.l.google.com:19302'],
+        urls: [...rawTurnUrls, 'stun:stun.l.google.com:19302'],
+        turn_urls: rawTurnUrls,
         username,
         credential,
         ttl_sec: ttl,
+        has_turn: rawTurnUrls.length > 0,
       });
       return;
     }
@@ -546,12 +693,15 @@ export class ProductionDevRelay {
 
   _broadcastOnlineStatus(userId, isOnline) {
     const msg = { event: 'PRESENCE_STATUS', user_id: userId, is_online: Boolean(isOnline) };
+    const isProd = process.env.NODE_ENV === 'production';
     for (const c of this.wsClients.values()) {
-      if (c && c.userId !== userId && !c.socket.destroyed) {
-        try {
-          c.sendJson(msg);
-        } catch {}
-      }
+      if (!c || c.userId === userId || c.socket.destroyed) continue;
+      // In production, ONLY notify clients who explicitly subscribed to this contact's userId!
+      if (isProd && (!c.watchedIds || !c.watchedIds.has(userId))) continue;
+      if (!isProd && c.watchedIds && !c.watchedIds.has(userId)) continue;
+      try {
+        c.sendJson(msg);
+      } catch {}
     }
   }
 
@@ -593,7 +743,7 @@ export class ProductionDevRelay {
     const sendJson = (obj) => {
       if (!socket.destroyed) socket.write(encodeWsTextFrame(JSON.stringify(obj), false));
     };
-    const client = { socket, userId: claims.uid, deviceId: claims.did, sendJson };
+    const client = { socket, userId: claims.uid, deviceId: claims.did, sendJson, watchedIds: null };
     this.wsClients.set(devKey, client);
     this._broadcastOnlineStatus(claims.uid, true);
 
@@ -627,10 +777,16 @@ export class ProductionDevRelay {
           const res = this.redis.recordMediaAck(ev.media_id, claims.uid, claims.did, ev.ack_token_proof);
           if (res.status === 'PURGED') {
             const blob = this.mediaBlobs.get(ev.media_id);
-            if (blob) blob.fill(0);
+            if (blob) {
+              this.mediaTotalBytes = Math.max(0, this.mediaTotalBytes - blob.length);
+              blob.fill(0);
+            }
             this.mediaBlobs.delete(ev.media_id);
             this.metrics.mediaPurged++;
           }
+        } else if (ev.event === 'SUBSCRIBE_PRESENCE') {
+          const ids = Array.isArray(ev.contact_ids) ? ev.contact_ids.map((x) => String(x)).slice(0, 200) : [];
+          client.watchedIds = new Set(ids);
         } else if (ev.event === 'CALL_SIGNAL') {
           const target = this.wsClients.get(`${ev.to_user_id}:${ev.to_device_id || 1}`);
           if (target) {
