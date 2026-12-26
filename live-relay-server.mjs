@@ -38,6 +38,7 @@ export class ProductionDevRelay {
     // Public directory index: username_lower -> user_id (strictly public handle + public key ONLY!)
     this.usernameIndex = new Map();
     // Delivery token lookup map for verified contacts/lookups (opaque public access key)
+    this._latestReleaseCache = { ts: 0, data: null };
     this.userPublicDirectory = new Map(); // user_id -> { user_id, username, identity_pub_b64, delivery_token_b64 }
 
     this.mediaBlobs = new Map();
@@ -156,6 +157,64 @@ export class ProductionDevRelay {
       return;
     }
 
+    // Direct 1-tap APK Download Link: https://tawasol-tbcm.onrender.com/download
+    if (req.method === 'GET' && (p === '/download' || p === '/apk' || p === '/tawasol.apk')) {
+      const rel = await this._getLatestApkRelease();
+      const targetUrl = rel?.apkUrl || 'https://github.com/m1k2h3a41234-boop/tawasol/releases/latest';
+      res.writeHead(302, {
+        Location: targetUrl,
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+      });
+      res.end();
+      return;
+    }
+
+    // Arabic Mobile Download Landing Page: https://tawasol-tbcm.onrender.com/
+    if (req.method === 'GET' && p === '/') {
+      const rel = await this._getLatestApkRelease();
+      const ver = rel?.version || 'الأحدث';
+      const sizeMb = rel?.sizeMb ? `${rel.sizeMb} MB` : 'APK';
+      const html = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>تواصل الآمن — تحميل التطبيق</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif; }
+    body { margin: 0; min-height: 100vh; background: #0B141A; color: #fff; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .card { max-width: 420px; width: 100%; background: #111B21; border: 1px solid #233138; border-radius: 26px; padding: 30px 24px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+    .badge { display: inline-block; background: #0A332C; color: #00A884; padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 700; margin-bottom: 14px; }
+    .icon { width: 78px; height: 78px; border-radius: 22px; background: linear-gradient(135deg, #00A884, #0A332C); margin: 0 auto 16px; display: flex; align-items: center; justify-content: center; font-size: 38px; }
+    h1 { margin: 0 0 8px; font-size: 26px; }
+    p { margin: 0 0 22px; color: #94A3B8; font-size: 14.5px; line-height: 1.6; }
+    .btn { display: block; width: 100%; background: #00A884; color: #05130E; text-decoration: none; font-weight: 800; font-size: 16px; padding: 15px 18px; border-radius: 16px; transition: opacity .15s; }
+    .btn:active { opacity: .85; }
+    .meta { margin-top: 16px; font-size: 12.5px; color: #64748B; }
+    .features { margin-top: 22px; text-align: right; background: #0B141A; border-radius: 16px; padding: 14px 16px; font-size: 13px; color: #CBD5E1; line-height: 1.9; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🛡️</div>
+    <div class="badge">الإصدار ${ver} • ${sizeMb}</div>
+    <h1>تطبيق تواصل الآمن</h1>
+    <p>مراسلات ومكالمات صوتية وفيديو مشفّرة من طرف إلى طرف بصفر تخزين سحابي.</p>
+    <a class="btn" href="/download">⬇️ تنزيل تطبيق تواصل للأندرويد (APK)</a>
+    <div class="features">
+      ✅ تشفير كامل من طرف إلى طرف (PQXDH + Sealed Sender)<br/>
+      ✅ صفر تخزين للرسائل أو الصور على السيرفر<br/>
+      ✅ مكالمات صوتية وفيديو مشفّرة + تحديثات تلقائية
+    </div>
+    <div class="meta">يدعم أندرويد 7.0 فأحدث • يتم التحميل مباشرة بأحدث إصدار</div>
+  </div>
+</body>
+</html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(html);
+      return;
+    }
+
     if (req.method === 'POST' && p === '/api/v1/auth/otp/request') {
       const body = JSON.parse((await this._readBody(req, 4096)).toString('utf8'));
       const ph = hashPhoneArgon2id(body.phone || '', this.phonePepper);
@@ -209,9 +268,18 @@ export class ProductionDevRelay {
       });
 
       if (userKey) this.usernameIndex.set(userKey, userId);
+      const rawShortCode = body.short_code ? String(body.short_code).trim().toUpperCase() : null;
+      if (rawShortCode) {
+        const normalizedCode = rawShortCode.replace(/[^A-Z0-9]/g, '').toLowerCase();
+        if (normalizedCode.length >= 6) {
+          this.usernameIndex.set(normalizedCode, userId);
+          this.usernameIndex.set(rawShortCode.toLowerCase(), userId);
+        }
+      }
       this.userPublicDirectory.set(userId, {
         user_id: userId,
         username: cleanUsername || userId.slice(0, 8),
+        short_code: rawShortCode || '',
         identity_public_key_b64: body.identity_public_key_b64 || body.identity_dh_pub_b64 || '',
         delivery_token_b64: body.delivery_token_b64 || '',
       });
@@ -272,21 +340,42 @@ export class ProductionDevRelay {
       return;
     }
 
-    // Public handle lookup for adding contacts by username (returns public key + delivery token ONLY)
+    // Public handle OR 12-char short pairing code lookup (returns public key + delivery token ONLY)
     if (req.method === 'GET' && p === '/api/v1/users/lookup') {
-      const q = (url.searchParams.get('username') || '').trim().toLowerCase().replace(/^@/, '');
-      const uid = this.usernameIndex.get(q) || (this.userPublicDirectory.has(q) ? q : null);
+      const qRaw = (url.searchParams.get('username') || '').trim().replace(/^@/, '');
+      const q = qRaw.toLowerCase();
+      const qCompact = qRaw.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+      const uid =
+        this.usernameIndex.get(q) ||
+        this.usernameIndex.get(qCompact) ||
+        (this.userPublicDirectory.has(qRaw) ? qRaw : null) ||
+        (this.userPublicDirectory.has(q) ? q : null);
       if (!uid || !this.userPublicDirectory.has(uid)) {
         this._sendJson(res, 404, { error: 'user not found' });
         return;
       }
-      this._sendJson(res, 200, this.userPublicDirectory.get(uid));
+      const entry = this.userPublicDirectory.get(uid);
+      this._sendJson(res, 200, { ...entry, is_online: this._isUserOnline(uid) });
       return;
     }
 
-    // List registered online/discoverable peers (handy for quick LAN testing)
+    // Real-time RAM-only online presence query (ZERO storage, ZERO last-seen!)
+    if (req.method === 'GET' && p === '/api/v1/presence') {
+      const idsParam = url.searchParams.get('ids') || '';
+      const ids = idsParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 200);
+      const online = {};
+      for (const id of ids) {
+        online[id] = this._isUserOnline(id);
+      }
+      this._sendJson(res, 200, { online });
+      return;
+    }
+
+    // List registered online/discoverable peers
     if (req.method === 'GET' && p === '/api/v1/users/directory') {
-      const peers = Array.from(this.userPublicDirectory.values()).filter((u) => u.user_id !== claims.uid);
+      const peers = Array.from(this.userPublicDirectory.values())
+        .filter((u) => u.user_id !== claims.uid)
+        .map((u) => ({ ...u, is_online: this._isUserOnline(u.user_id) }));
       this._sendJson(res, 200, { users: peers });
       return;
     }
@@ -419,6 +508,53 @@ export class ProductionDevRelay {
     return { queuedOffline: true };
   }
 
+  async _getLatestApkRelease() {
+    const now = Date.now();
+    if (this._latestReleaseCache.data && now - this._latestReleaseCache.ts < 5 * 60 * 1000) {
+      return this._latestReleaseCache.data;
+    }
+    const repo = process.env.GITHUB_RELEASE_REPO || 'm1k2h3a41234-boop/tawasol';
+    try {
+      const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Tawasol-Relay/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) return this._latestReleaseCache.data;
+      const json = await resp.json();
+      const assets = Array.isArray(json.assets) ? json.assets : [];
+      const apk = assets.find((a) => String(a.name || '').toLowerCase().endsWith('.apk'));
+      if (!apk || !apk.browser_download_url) return this._latestReleaseCache.data;
+      const info = {
+        version: String(json.tag_name || '').replace(/^v/i, ''),
+        apkUrl: apk.browser_download_url,
+        sizeMb: apk.size ? (apk.size / (1024 * 1024)).toFixed(1) : null,
+      };
+      this._latestReleaseCache = { ts: now, data: info };
+      return info;
+    } catch {
+      return this._latestReleaseCache.data;
+    }
+  }
+
+  _isUserOnline(userId) {
+    const prefix = `${userId}:`;
+    for (const [k, c] of this.wsClients.entries()) {
+      if (k.startsWith(prefix) && c && !c.socket.destroyed) return true;
+    }
+    return false;
+  }
+
+  _broadcastOnlineStatus(userId, isOnline) {
+    const msg = { event: 'PRESENCE_STATUS', user_id: userId, is_online: Boolean(isOnline) };
+    for (const c of this.wsClients.values()) {
+      if (c && c.userId !== userId && !c.socket.destroyed) {
+        try {
+          c.sendJson(msg);
+        } catch {}
+      }
+    }
+  }
+
   _spillInFlight(msgId) {
     const e = this.inFlight.get(msgId);
     if (!e) return;
@@ -459,6 +595,7 @@ export class ProductionDevRelay {
     };
     const client = { socket, userId: claims.uid, deviceId: claims.did, sendJson };
     this.wsClients.set(devKey, client);
+    this._broadcastOnlineStatus(claims.uid, true);
 
     const onPresence = (payload) => sendJson(payload);
     this.redis.on(`ephem:presence:${claims.uid}`, onPresence);
@@ -520,7 +657,12 @@ export class ProductionDevRelay {
     );
 
     const cleanup = () => {
-      if (this.wsClients.get(devKey) === client) this.wsClients.delete(devKey);
+      if (this.wsClients.get(devKey) === client) {
+        this.wsClients.delete(devKey);
+        if (!this._isUserOnline(claims.uid)) {
+          this._broadcastOnlineStatus(claims.uid, false);
+        }
+      }
       this.redis.off(`ephem:presence:${claims.uid}`, onPresence);
       for (const [mid, e] of Array.from(this.inFlight.entries())) {
         if (e.toUserId === claims.uid && e.toDeviceId === claims.did) {
