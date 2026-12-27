@@ -47,6 +47,8 @@ export function encodeWsTextFrame(str, masked = false) {
 export class WsFrameDecoder {
   constructor(onMessage, onClose) {
     this.buf = Buffer.alloc(0);
+    this._fragChunks = [];
+    this._fragOpcode = 0;
     this.onMessage = onMessage;
     this.onClose = onClose;
   }
@@ -54,6 +56,7 @@ export class WsFrameDecoder {
   push(chunk) {
     this.buf = Buffer.concat([this.buf, chunk]);
     while (this.buf.length >= 2) {
+      const fin = (this.buf[0] & 0x80) !== 0;
       const opcode = this.buf[0] & 0x0F;
       const masked = (this.buf[1] & 0x80) !== 0;
       let len = this.buf[1] & 0x7F;
@@ -82,8 +85,28 @@ export class WsFrameDecoder {
         if (this.onClose) this.onClose();
         return;
       }
-      if (opcode === 0x01) {
-        this.onMessage(payload.toString('utf8'));
+      // Control frames (ping 0x09 / pong 0x0A) do not interrupt fragmented data frames
+      if (opcode === 0x09 || opcode === 0x0A) {
+        continue;
+      }
+      if (opcode === 0x01 || opcode === 0x02) {
+        if (fin) {
+          this._fragChunks = [];
+          this._fragOpcode = 0;
+          if (opcode === 0x01) this.onMessage(payload.toString('utf8'));
+        } else {
+          this._fragOpcode = opcode;
+          this._fragChunks = [Buffer.from(payload)];
+        }
+      } else if (opcode === 0x00 && this._fragOpcode !== 0) {
+        this._fragChunks.push(Buffer.from(payload));
+        if (fin) {
+          const full = Buffer.concat(this._fragChunks);
+          const origOp = this._fragOpcode;
+          this._fragChunks = [];
+          this._fragOpcode = 0;
+          if (origOp === 0x01) this.onMessage(full.toString('utf8'));
+        }
       }
     }
   }
