@@ -740,6 +740,17 @@ export class ProductionDevRelay {
     );
 
     const devKey = `${claims.uid}:${claims.did}`;
+    // Immediately retire any stale half-open socket & spill its un-ACKed in-flight messages BEFORE pulling offline queue!
+    const prevClient = this.wsClients.get(devKey);
+    if (prevClient && prevClient.socket && !prevClient.socket.destroyed) {
+      try { prevClient.socket.destroy(); } catch {}
+    }
+    for (const [mid, e] of Array.from(this.inFlight.entries())) {
+      if (e.toUserId === claims.uid && e.toDeviceId === claims.did) {
+        this._spillInFlight(mid);
+      }
+    }
+
     const sendJson = (obj) => {
       if (!socket.destroyed) socket.write(encodeWsTextFrame(JSON.stringify(obj), false));
     };
@@ -762,6 +773,10 @@ export class ProductionDevRelay {
         try {
           ev = JSON.parse(msgStr);
         } catch {
+          return;
+        }
+        if (ev.event === 'PING') {
+          sendJson({ event: 'PONG', ts: ev.ts || Date.now() });
           return;
         }
         if (ev.event === 'MSG_ACK') {
